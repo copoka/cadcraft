@@ -9,7 +9,7 @@ publish = false
 default-run = "cadcraft"
 
 [features]
-default = ["collab"]
+default = []
 # The shared session (RFC-0020); off by default, the editor stays single-user without it.
 collab = ["cadcraft-ui-egui/collab"]
 
