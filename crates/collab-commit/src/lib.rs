@@ -163,7 +163,11 @@ mod tests {
     fn a_dwg_commit_counts_the_host_drawing_while_the_block_editor_is_open() {
         let mut drawing = Drawing::new_metric();
         drawing
-            .add(&Space::Model, Common::default(), EntityKind::Unknown(Unknown { dxf_type: "ACAD_PROXY_ENTITY".into(), tags: Vec::new() }))
+            .add(
+                &Space::Model,
+                Common::default(),
+                EntityKind::Unknown(Unknown { dxf_type: "ACAD_PROXY_ENTITY".into(), tags: Vec::new(), graphics: Vec::new() }),
+            )
             .unwrap();
         drawing.blocks.insert("DOOR".into(), Arc::new(Block::new("DOOR")));
         let mut session = session(drawing);
