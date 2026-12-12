@@ -725,9 +725,17 @@ pub struct Block {
     pub explodable: bool,
     #[serde(default)]
     pub units: u8,
+    /// References to this block scale uniformly (the BLOCK_RECORD's group 281).
+    #[serde(default)]
+    pub scale_uniformly: bool,
     /// The parameters of an associative array when this is an array block.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub array: Option<crate::ArrayParams>,
+    /// An xref's file as its loaded objects were read from it: size and modification time (as the
+    /// system gives it, so a time before 1970 is kept too). Kept per drawing, so an edit in place (REFEDIT) can tell whether
+    /// the file changed since this drawing loaded it (session state; not saved).
+    #[serde(skip)]
+    pub xref_stamp: Option<(u64, std::time::SystemTime)>,
 }
 
 /// The load state of an external reference.
@@ -773,7 +781,9 @@ impl Block {
             xref_path: None,
             explodable: true,
             units: 0,
+            scale_uniformly: false,
             array: None,
+            xref_stamp: None,
         }
     }
 }
@@ -782,6 +792,10 @@ impl Block {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct PageSetup {
+    /// Original plot subclass and the modeled values it was read with.
+    /// Only edits that clone the page retain these original fields; the JSON form does not carry them.
+    #[serde(skip)]
+    pub file_plot_settings: Option<Box<FilePlotSettings>>,
     pub device: String,
     pub paper: String,
     /// Paper size in millimetres (portrait width/height before rotation).
@@ -789,7 +803,7 @@ pub struct PageSetup {
     pub height_mm: f64,
     pub margins_mm: [f64; 4],
     pub landscape: bool,
-    /// "layout" | "extents" | "display" | "window" | "limits".
+    /// "layout" | "extents" | "display" | "window" | "limits" | "view".
     pub plot_area: String,
     /// Plot window corners `[x1, y1, x2, y2]` (DXF plot layout groups 48, 49, 140, 141); used when `plot_area` is "window".
     pub plot_window: [f64; 4],
@@ -821,11 +835,24 @@ pub struct PageSetup {
     /// save keeps where the sheet sits; `None` for a page CADCraft made, written as 0,0 (#2109).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image_origin: Option<Vec2>,
+    /// The plot layout flags (DXF group 70 of AcDbPlotSettings) as the file had them. Saving keeps
+    /// the bits CADCraft doesn't model (plot paper space last, plot with plot styles, standard
+    /// scale and the rest) as read instead of forcing its defaults (#3227); `None` for page setups
+    /// made in CADCraft.
+    #[serde(skip)]
+    pub file_plot_flags: Option<i64>,
+    /// The standard scale the file chose (DXF group 75, such as 25 for 1:50) and the plot scale it
+    /// was read with. While the scale is unchanged, saving keeps that choice and the standard scale
+    /// flag instead of writing the scale as a custom one; `None` for a custom scale, scaled to
+    /// fit, or a page setup made in CADCraft.
+    #[serde(skip)]
+    pub file_standard_scale: Option<(i64, f64)>,
 }
 
 impl Default for PageSetup {
     fn default() -> Self {
         PageSetup {
+            file_plot_settings: None,
             device: "None".into(),
             paper: "ANSI A (8.50 x 11.00 Inches)".into(),
             width_mm: 215.9,
@@ -844,8 +871,19 @@ impl Default for PageSetup {
             paper_mm: None,
             file_paper: None,
             image_origin: None,
+            file_plot_flags: None,
+            file_standard_scale: None,
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FilePlotSettings {
+    /// Groups after AcDbPlotSettings and before AcDbLayout, including unmodeled fields.
+    /// See the Autodesk DXF Reference, LAYOUT and PLOTSETTINGS.
+    pub tags: Vec<craft_dxf::Tag>,
+    /// The interpreted page with no nested file settings, for detecting edits on save.
+    pub page: PageSetup,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -871,6 +909,11 @@ pub struct Layout {
     /// them; `None` for a layout CADCraft made, written as 0,0 to 12,9 (#2109).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<(Vec2, Vec2)>,
+    /// The layout's own flags (LAYOUT group 70 after the AcDbLayout marker; DXF Reference: 1 is
+    /// its PSLTSCALE and 2 its LIMCHECK, each the value while the layout is current) as the file
+    /// had them; `None` for a layout CADCraft made, saved with the drawing's PSLTSCALE.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flags: Option<i64>,
 }
 
 impl Layout {
@@ -884,6 +927,7 @@ impl Layout {
             ucs: None,
             ucs_previous: Vec::new(),
             limits: None,
+            flags: None,
         }
     }
 }
@@ -990,8 +1034,8 @@ impl LayerState {
     pub const ALL: u32 = 2047;
 
     /// A state of every property of `layers`, with `current` the layer restoring makes current.
-    pub fn new(name: impl Into<String>, layers: Vec<Layer>, current: impl Into<String>) -> Self {
-        LayerState { name: name.into(), layers, current: current.into(), ..LayerState::default() }
+    pub fn new(name: impl Into<String>, layers: impl Into<Vec<Layer>>, current: impl Into<String>) -> Self {
+        LayerState { name: name.into(), layers: layers.into(), current: current.into(), ..LayerState::default() }
     }
 }
 
@@ -1002,6 +1046,160 @@ pub struct Group {
     pub description: String,
     pub selectable: bool,
     pub members: Vec<crate::Handle>,
+}
+
+/// Renames the drawing performed on its named table records: a record keeps its identity across
+/// a rename, so a collaborator can carry the rename as one change instead of a delete and a
+/// create (which would cascade a layer's or a layout's objects away).
+///
+/// The engine records these as its commands run; [`crate::TableRenames::layer`] and its siblings
+/// follow the drawing's own spelling, case-insensitively, as every table lookup does.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TableRenames {
+    /// `(from, to)` for layers, in the drawing's own spelling.
+    pub layers: Vec<(String, String)>,
+    /// `(from, to)` for layouts.
+    pub layouts: Vec<(String, String)>,
+    /// `(from, to)` for linetypes, as the drawing spells them.
+    pub linetypes: Vec<(String, String)>,
+    /// `(from, to)` for text styles.
+    pub text_styles: Vec<(String, String)>,
+    /// `(from, to)` for dimension styles.
+    pub dim_styles: Vec<(String, String)>,
+    /// `(from, to)` for multileader styles.
+    pub mleader_styles: Vec<(String, String)>,
+    /// `(from, to)` for table styles.
+    pub table_styles: Vec<(String, String)>,
+    /// `(from, to)` for named views.
+    pub views: Vec<(String, String)>,
+    /// `(from, to)` for saved viewport configurations.
+    pub vports: Vec<(String, String)>,
+    /// `(from, to)` for named UCSs.
+    pub ucss: Vec<(String, String)>,
+    /// `(from, to)` for layer states.
+    pub layer_states: Vec<(String, String)>,
+    /// `(from, to)` for groups.
+    pub groups: Vec<(String, String)>,
+}
+
+impl TableRenames {
+    /// Whether nothing was renamed.
+    pub fn is_empty(&self) -> bool {
+        self.layers.is_empty()
+            && self.layouts.is_empty()
+            && self.linetypes.is_empty()
+            && self.text_styles.is_empty()
+            && self.dim_styles.is_empty()
+            && self.mleader_styles.is_empty()
+            && self.table_styles.is_empty()
+            && self.views.is_empty()
+            && self.vports.is_empty()
+            && self.ucss.is_empty()
+            && self.layer_states.is_empty()
+            && self.groups.is_empty()
+    }
+
+    /// The new layer name for `from`, case-insensitively.
+    pub fn layer(&self, from: &str) -> Option<&str> {
+        self.layers.iter().find(|(old, _)| old.eq_ignore_ascii_case(from)).map(|(_, new)| new.as_str())
+    }
+
+    /// The new linetype name for `from`, case-insensitively.
+    pub fn linetype(&self, from: &str) -> Option<&str> {
+        self.linetypes.iter().find(|(old, _)| old.eq_ignore_ascii_case(from)).map(|(_, new)| new.as_str())
+    }
+
+    /// The new text style name for `from`, case-insensitively.
+    pub fn text_style(&self, from: &str) -> Option<&str> {
+        self.text_styles.iter().find(|(old, _)| old.eq_ignore_ascii_case(from)).map(|(_, new)| new.as_str())
+    }
+
+    /// The new dimension style name for `from`, case-insensitively.
+    pub fn dim_style(&self, from: &str) -> Option<&str> {
+        self.dim_styles.iter().find(|(old, _)| old.eq_ignore_ascii_case(from)).map(|(_, new)| new.as_str())
+    }
+
+    /// The new multileader style name for `from`, case-insensitively.
+    pub fn mleader_style(&self, from: &str) -> Option<&str> {
+        self.mleader_styles.iter().find(|(old, _)| old.eq_ignore_ascii_case(from)).map(|(_, new)| new.as_str())
+    }
+
+    /// The new table style name for `from`, case-insensitively.
+    pub fn table_style(&self, from: &str) -> Option<&str> {
+        self.table_styles.iter().find(|(old, _)| old.eq_ignore_ascii_case(from)).map(|(_, new)| new.as_str())
+    }
+
+    /// Add the renames of `other` that are not here yet.
+    pub fn absorb(&mut self, other: &TableRenames) {
+        fn extend(into: &mut Vec<(String, String)>, from: &[(String, String)]) {
+            for (old, new) in from {
+                if !into.iter().any(|(a, b)| a.eq_ignore_ascii_case(old) && b.eq_ignore_ascii_case(new)) {
+                    into.push((old.clone(), new.clone()));
+                }
+            }
+        }
+        extend(&mut self.layers, &other.layers);
+        extend(&mut self.layouts, &other.layouts);
+        extend(&mut self.linetypes, &other.linetypes);
+        extend(&mut self.text_styles, &other.text_styles);
+        extend(&mut self.dim_styles, &other.dim_styles);
+        extend(&mut self.mleader_styles, &other.mleader_styles);
+        extend(&mut self.table_styles, &other.table_styles);
+        extend(&mut self.views, &other.views);
+        extend(&mut self.vports, &other.vports);
+        extend(&mut self.ucss, &other.ucss);
+        extend(&mut self.layer_states, &other.layer_states);
+        extend(&mut self.groups, &other.groups);
+    }
+
+    /// Fold each kind's chain: `a → b`, `b → c` becomes `a → c`, and a name that came back
+    /// disappears. A round trip while a tick is locked leaves one rename for the first tick that
+    /// submits.
+    pub fn collapse(&mut self) {
+        fn fold(list: &mut Vec<(String, String)>) {
+            for _ in 0..64 {
+                let mut changed = false;
+                let mut i = 0;
+                while i < list.len() {
+                    if list[i].0.eq_ignore_ascii_case(&list[i].1) {
+                        list.remove(i);
+                        changed = true;
+                        continue;
+                    }
+                    let mut j = i + 1;
+                    while j < list.len() {
+                        if list[j].0.eq_ignore_ascii_case(&list[i].1) {
+                            list[i].1 = list[j].1.clone();
+                            list.remove(j);
+                            changed = true;
+                        } else if list[j].1.eq_ignore_ascii_case(&list[i].0) {
+                            list[i].0 = list[j].0.clone();
+                            list.remove(j);
+                            changed = true;
+                        } else {
+                            j += 1;
+                        }
+                    }
+                    i += 1;
+                }
+                if !changed {
+                    break;
+                }
+            }
+        }
+        fold(&mut self.layers);
+        fold(&mut self.layouts);
+        fold(&mut self.linetypes);
+        fold(&mut self.text_styles);
+        fold(&mut self.dim_styles);
+        fold(&mut self.mleader_styles);
+        fold(&mut self.table_styles);
+        fold(&mut self.views);
+        fold(&mut self.vports);
+        fold(&mut self.ucss);
+        fold(&mut self.layer_states);
+        fold(&mut self.groups);
+    }
 }
 
 /// Shared ownership helper: blocks are cloned on write.
